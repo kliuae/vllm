@@ -14,7 +14,7 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
-from vllm.models.minimax_m3.amd import akr_attn, akr_config
+from vllm.models.minimax_m3.amd import akr_attn, akr_config, index_rank_owned
 from vllm.models.minimax_m3.amd.indexer_msa import (
     MSA_INDEX_HEAD_DIM,
     MSA_SCORE_TYPE,
@@ -199,6 +199,9 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
                 dtype=torch.int32,
                 device=iq.device,
             )
+
+        if index_rank_owned.scoring():
+            return index_rank_owned.topk(self, iq, kv, md, buf)
 
         decode_topk: torch.Tensor | None = None
         prefill_topk: torch.Tensor | None = None

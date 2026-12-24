@@ -264,7 +264,22 @@ class SingleTypeKVCacheManager(ABC):
         num_evictable_blocks = self._get_num_evictable_blocks(
             new_computed_blocks[num_skipped_new_computed_blocks:]
         )
+        cow_position = None
         if self._has_partial_local_hit(new_computed_blocks, num_local_computed_tokens):
+            cow_position = num_local_computed_tokens // self.block_size
+        residue_blocks = self.block_pool.residue_blocks_to_allocate(
+            (
+                blk
+                for blk in new_computed_blocks[num_skipped_new_computed_blocks:]
+                if blk.ref_cnt == 0 and not blk.is_null
+            ),
+            num_required_blocks - num_new_blocks,
+            num_new_blocks,
+            cow_position,
+        )
+        if residue_blocks is not None:
+            return residue_blocks
+        if cow_position is not None:
             # Reserve the extra block that allocate_new_blocks pulls for the
             # partial-hit CoW redirect.
             num_new_blocks += 1
@@ -367,7 +382,9 @@ class SingleTypeKVCacheManager(ABC):
         num_new_blocks = max(
             0, cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks)
         )
-        allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+        allocated_blocks = self.block_pool.get_new_blocks(
+            num_new_blocks, first_position=len(req_blocks)
+        )
         req_blocks.extend(allocated_blocks)
         if self._record_new_block_ids and record_for_zeroing:
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
@@ -397,7 +414,7 @@ class SingleTypeKVCacheManager(ABC):
             # correct; the extra block was reserved by
             # get_num_blocks_to_allocate.
             block_idx, source_block = self._partial_hit_reqs.pop(request_id)
-            cow_block = self.block_pool.get_new_blocks(1)[0]
+            cow_block = self.block_pool.get_new_blocks(1, first_position=block_idx)[0]
             self._apply_cow(request_id, block_idx, source_block, cow_block)
             self.new_block_ids.append(cow_block.block_id)
             cow_blocks.append(cow_block)
@@ -408,7 +425,9 @@ class SingleTypeKVCacheManager(ABC):
         if num_new_blocks <= 0:
             return cow_blocks
         else:
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+            new_blocks = self.block_pool.get_new_blocks(
+                num_new_blocks, first_position=len(req_blocks)
+            )
             req_blocks.extend(new_blocks)
             if self._record_new_block_ids:
                 self.new_block_ids.extend(b.block_id for b in new_blocks)

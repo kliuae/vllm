@@ -108,6 +108,7 @@ from vllm.models.minimax_m3.amd import (
     akr_attn,
     akr_config,
     akr_moe,
+    index_rank_owned,
     sample_akr,  # amd_kernels sampling
     sp_prefill_akr,
     top_p_akr,  # amd_kernels top-p
@@ -884,6 +885,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         # index cache.
         self.use_nvfp4_kv = get_kv_quant_mode(self.kv_cache_dtype).is_nvfp4
         self.akr_qkv_insert = akr_attn.qkv_on(self)
+        if index_rank_owned.scoring():
+            index_rank_owned.check_layer(self)
         # Indexer and main attention are separate impls. This indexer is
         # ROCm-only, so the model selects it rather than the neutral
         # MiniMaxM3Indexer, which knows nothing about it and would pick its own.
@@ -1244,12 +1247,17 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         ):
             # the QKV GEMM (its split-K partials where amd_kernels defers the
             # reduce) and the norm / RoPE / NVFP4 inserts in one library call
+            index_slot_mapping = fwd_slot_mapping[self.indexer.index_cache.prefix]
+            if index_rank_owned.enabled():
+                index_slot_mapping = index_rank_owned.owned_slot_mapping(
+                    index_slot_mapping
+                )
             q, index_q = akr_attn.qkv_norm_rope_nvfp4_insert(
                 self,
                 hidden_states,
                 positions,
                 fwd_slot_mapping[self.layer_name],
-                fwd_slot_mapping[self.indexer.index_cache.prefix],
+                index_slot_mapping,
             )
             attn_output = self._attend_nvfp4(q, index_q)
         else:
@@ -1307,11 +1315,13 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
 
         main_slot_mapping = fwd_slot_mapping[self.layer_name]
         if self.use_nvfp4_kv:
+            index_slot_mapping = fwd_slot_mapping[self.indexer.index_cache.prefix]
+            if index_rank_owned.enabled():
+                index_slot_mapping = index_rank_owned.owned_slot_mapping(
+                    index_slot_mapping
+                )
             q, index_q = self._norm_rope_nvfp4_insert(
-                qkv,
-                positions,
-                main_slot_mapping,
-                fwd_slot_mapping[self.indexer.index_cache.prefix],
+                qkv, positions, main_slot_mapping, index_slot_mapping
             )
             return self._attend_nvfp4(q, index_q)
         q = qkv.new_empty((num_tokens, self.q_size))

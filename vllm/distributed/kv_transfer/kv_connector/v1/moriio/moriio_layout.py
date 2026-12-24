@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from collections.abc import Callable, Mapping
 from functools import cache
 from typing import NamedTuple, cast
@@ -16,6 +17,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
     group_kernel_blocks,
 )
 
@@ -459,6 +461,40 @@ def merge_contiguous_offsets(
     )
 
 
+class OwnedBlockLayout(NamedTuple):
+    """A peer layer whose rank `rank` keeps only blocks b with b % world ==
+    rank, each as a whole page at slot b // world."""
+
+    world: int
+    rank: int
+
+    def slot(self, block_id: int) -> int | None:
+        slot, owner = divmod(block_id, self.world)
+        return slot if owner == self.rank else None
+
+
+# The pinned image's rank-owned MiniMax-M3 index cache
+# (models/minimax_m3/amd/index_rank_owned.py, VLLM_M31_INDEX_RANK_OWNED=1 on
+# the decode engines) keeps block b on TP rank b % 4 at slot b // 4 without
+# declaring it in the spec.
+M31_INDEX_RANK_OWNED_WORLD = 4
+
+
+def get_owned_block_layout(
+    spec: KVCacheSpec | None, tp_rank: int
+) -> OwnedBlockLayout | None:
+    world = getattr(spec, "owned_block_world", 1)
+    if (
+        world <= 1
+        and os.environ.get("VLLM_M31_INDEX_RANK_OWNED") == "1"
+        and getattr(spec, "cache_role", None) == SparseCacheRole.INDEXER
+    ):
+        world = M31_INDEX_RANK_OWNED_WORLD
+    if world <= 1:
+        return None
+    return OwnedBlockLayout(world, tp_rank % world)
+
+
 def validate_transfer_block_ids(
     local_block_ids: list[int],
     remote_block_ids: list[int],
@@ -494,6 +530,7 @@ def compute_block_transfer_offsets(
     merge_fn: Callable[
         [list[int], list[int], list[int]], tuple[list[int], list[int], list[int]]
     ] = merge_contiguous_offsets,
+    remote_owned: OwnedBlockLayout | None = None,
 ) -> tuple[list[int], list[int], list[int]]:
     geometry = cast(
         LayerTransferGeometry,
@@ -507,6 +544,19 @@ def compute_block_transfer_offsets(
     element_size = kv_cache.element_size()
     transfer_size_byte = geometry.block_len
     per_block = geometry.transfers_per_block
+    if remote_owned is not None:
+        if per_block != 1:
+            raise ValueError(
+                f"Layer {layer_name} splits a block into {per_block} regions, so "
+                "the peer cannot keep it as one owned page"
+            )
+        pairs = [
+            (lb, slot)
+            for lb, rb in zip(local_block_ids, remote_block_ids)
+            if (slot := remote_owned.slot(rb)) is not None
+        ]
+        local_block_ids = [lb for lb, _ in pairs]
+        remote_block_ids = [slot for _, slot in pairs]
     total = len(local_block_ids) * per_block
     offset_local = [0] * total
     offset_remote = [0] * total

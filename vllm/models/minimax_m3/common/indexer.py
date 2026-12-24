@@ -149,15 +149,42 @@ class MiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         compilation_config.static_forward_context[prefix] = self
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        from vllm.models.minimax_m3.amd import index_rank_owned
+
+        if self._rank_owned():
+            from vllm.distributed import get_tensor_model_parallel_rank
+
+            self.kv_cache = index_rank_owned.view_pages(kv_cache)
+            self.rank_owned_world = index_rank_owned.WORLD
+            self.rank_owned_rank = get_tensor_model_parallel_rank()
+            return
         # [B, H=1, N, C] -> [B, N, C]
         self.kv_cache = kv_cache.squeeze(1)
 
+    def _rank_owned(self) -> bool:
+        from vllm.models.minimax_m3.amd import index_rank_owned
+
+        if not index_rank_owned.enabled():
+            return False
+        if self.indexer_kv_dtype != "nvfp4":
+            raise ValueError(
+                "VLLM_M31_INDEX_RANK_OWNED needs indexer_kv_dtype='nvfp4', got "
+                f"{self.indexer_kv_dtype!r}"
+            )
+        return True
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        from vllm.models.minimax_m3.amd import index_rank_owned
+
         # Key-only: MLAAttentionSpec budgets one vector/token (not 2x for K+V).
         return MLAAttentionSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=1,
-            head_size=self.head_size,
+            head_size=(
+                index_rank_owned.ACCOUNT_HEAD_BYTES
+                if self._rank_owned()
+                else self.head_size
+            ),
             dtype=self.dtype,
             cache_role=SparseCacheRole.INDEXER,
         )

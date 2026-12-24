@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
@@ -104,6 +105,72 @@ class BlockHashToBlockMap:
         self._dup_ids.clear()
 
 
+# MiniMax-M3 rank-owned index cache (vllm/models/minimax_m3/amd/index_rank_owned.py):
+# amd_kernels' four-GPU indexer has rank b % 4 score block b of a request and read
+# its page p at slot p // 4, so position b must get a block id p = b mod 4.
+_INDEX_RANK_OWNED = os.environ.get("VLLM_M31_INDEX_RANK_OWNED", "0") == "1"
+_RESIDUES = 4
+
+
+class _ResidueFreeQueues:
+    """The free blocks in four queues by block id mod 4, each in eviction order."""
+
+    def __init__(self, blocks: list[KVCacheBlock]) -> None:
+        self.queues = [
+            FreeKVCacheBlockQueue([b for b in blocks if b.block_id % _RESIDUES == r])
+            for r in range(_RESIDUES)
+        ]
+
+    @property
+    def num_free_blocks(self) -> int:
+        # Any n of these blocks, taken round-robin by position, fit every queue.
+        return _RESIDUES * min(q.num_free_blocks for q in self.queues)
+
+    @property
+    def num_free_blocks_total(self) -> int:
+        return sum(q.num_free_blocks for q in self.queues)
+
+    def popleft(self) -> KVCacheBlock:
+        return self.queues[0].popleft()
+
+    @staticmethod
+    def per_queue(first_position: int, n: int) -> list[int]:
+        return [
+            n // _RESIDUES + ((r - first_position) % _RESIDUES < n % _RESIDUES)
+            for r in range(_RESIDUES)
+        ]
+
+    def fits_at(self, first_position: int, n: int) -> bool:
+        return all(
+            need <= q.num_free_blocks
+            for need, q in zip(self.per_queue(first_position, n), self.queues)
+        )
+
+    def popleft_at(self, first_position: int, n: int) -> list[KVCacheBlock]:
+        return [
+            self.queues[(first_position + i) % _RESIDUES].popleft() for i in range(n)
+        ]
+
+    def _by_queue(self, blocks: Iterable[KVCacheBlock]) -> list[list[KVCacheBlock]]:
+        out: list[list[KVCacheBlock]] = [[] for _ in range(_RESIDUES)]
+        for b in blocks:
+            out[b.block_id % _RESIDUES].append(b)
+        return out
+
+    def append_n(self, blocks: list[KVCacheBlock]) -> None:
+        for q, bs in zip(self.queues, self._by_queue(blocks)):
+            if bs:
+                q.append_n(bs)
+
+    def prepend_n(self, blocks: list[KVCacheBlock]) -> None:
+        for q, bs in zip(self.queues, self._by_queue(blocks)):
+            if bs:
+                q.prepend_n(bs)
+
+    def remove(self, block: KVCacheBlock) -> None:
+        self.queues[block.block_id % _RESIDUES].remove(block)
+
+
 class BlockPool:
     """BlockPool that manages KVCacheBlocks.
     It provides methods to allocate, free and cache the kv cache blocks. The
@@ -150,7 +217,11 @@ class BlockPool:
         # Free block queue that constructs and manipulates a doubly linked
         # list of free blocks (including eviction candidates when caching is
         # enabled).
-        self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
+        self.free_block_queue: FreeKVCacheBlockQueue | _ResidueFreeQueues
+        if _INDEX_RANK_OWNED and medium == MEDIUM_GPU:
+            self.free_block_queue = _ResidueFreeQueues(self.blocks)
+        else:
+            self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
 
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap(
@@ -678,22 +749,39 @@ class BlockPool:
             # `num_tokens` only applies to the first (primary) insertion.
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
 
-    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+    def get_new_blocks(
+        self, num_blocks: int, first_position: int | None = None
+    ) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.
 
         Note that we do not check block cache in this function.
 
         Args:
             num_blocks: The number of blocks to allocate.
+            first_position: Position in its request of the first block; the
+                position-aware pool gives position b a block id = b mod 4.
 
         Returns:
             A list of new block.
 
         """
-        if num_blocks > self.get_num_free_blocks():
-            raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
-
-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        ret: list[KVCacheBlock]
+        if isinstance(self.free_block_queue, _ResidueFreeQueues):
+            if first_position is None:
+                raise RuntimeError(
+                    "The position-aware block pool (VLLM_M31_INDEX_RANK_OWNED) "
+                    "needs the position of the first new block."
+                )
+            # Not get_num_free_blocks() (4 x the smallest queue): the touches and
+            # takes earlier in the same allocate_slots can empty one queue while
+            # the queues these positions take from still hold enough blocks.
+            if not self.free_block_queue.fits_at(first_position, num_blocks):
+                raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
+            ret = self.free_block_queue.popleft_at(first_position, num_blocks)
+        else:
+            if num_blocks > self.get_num_free_blocks():
+                raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
+            ret = self.free_block_queue.popleft_n(num_blocks)
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -868,7 +956,13 @@ class BlockPool:
             False otherwise.
 
         """
-        num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
+        # Every free block, not the round-robin capacity of the residue queues.
+        num_free = getattr(
+            self.free_block_queue,
+            "num_free_blocks_total",
+            self.free_block_queue.num_free_blocks,
+        )
+        num_used_blocks = self.num_gpu_blocks - num_free
         if num_used_blocks != 1:  # The null block is always marked as used
             logger.warning(
                 "Failed to reset prefix cache because some "
@@ -908,6 +1002,28 @@ class BlockPool:
 
         """
         return self.free_block_queue.num_free_blocks
+
+    def residue_blocks_to_allocate(
+        self,
+        evictable: Iterable[KVCacheBlock],
+        first_position: int,
+        num_new_blocks: int,
+        cow_position: int | None,
+    ) -> int | None:
+        if not isinstance(self.free_block_queue, _ResidueFreeQueues):
+            return None
+        need = _ResidueFreeQueues.per_queue(first_position, num_new_blocks)
+        for block in evictable:
+            need[block.block_id % _RESIDUES] += 1
+        if cow_position is not None:
+            need[cow_position % _RESIDUES] += 1
+        total = sum(need)
+        # Compared with get_num_free_blocks() (4 x the smallest queue), this passes
+        # only if the busiest queue's share fits the smallest queue. It equals the
+        # block count when the blocks spread evenly over the queues (one contiguous
+        # run of positions), and exceeds it when evictable hits are not contiguous
+        # (duplicate cached blocks) or a CoW block repeats a position.
+        return total + _RESIDUES * (max(need) - (total + _RESIDUES - 1) // _RESIDUES)
 
     def get_usage(self) -> float:
         """Get the KV cache usage.

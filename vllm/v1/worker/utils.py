@@ -141,6 +141,14 @@ class KVBlockZeroer:
         self._meta: (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int] | None
         ) = None
+        # Rank-owned layers (MiniMax-M3 rank-owned index cache) keep block b at slot
+        # b // world on rank b % world only, so they are zeroed by slot.
+        self._owned_meta: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int] | None
+        ) = None
+        self._owned_world = self._owned_rank = 0
+        owned_addrs: list[int] = []
+        owned_pages: list[int] = []
 
         if runner_only_attn_layers is None:
             runner_only_attn_layers = set()
@@ -163,8 +171,16 @@ class KVBlockZeroer:
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
                     continue
-                kv = static_forward_context[layer_name].kv_cache
+                layer = static_forward_context[layer_name]
+                kv = layer.kv_cache
                 if not isinstance(kv, torch.Tensor):
+                    continue
+                if getattr(layer, "rank_owned_world", 0):
+                    self._owned_world = layer.rank_owned_world
+                    self._owned_rank = layer.rank_owned_rank
+                    assert kv.is_contiguous() and kv[0].nbytes % 4 == 0
+                    owned_addrs.append(kv.data_ptr())
+                    owned_pages.append(kv[0].nbytes // 4)
                     continue
                 if group.kernel_block_stride:
                     # Bound views address kernel blocks; zero by manager block.
@@ -214,6 +230,8 @@ class KVBlockZeroer:
                         seg_block_strides.append(logical_block_stride_bytes // 4)
                         seg_page_sizes.append(kernel_page_bytes // 4)
 
+        if owned_addrs:
+            self._owned_meta = self._build_meta(owned_addrs, owned_pages, owned_pages)
         if not seg_addrs:
             self._meta = None
             return
@@ -229,10 +247,37 @@ class KVBlockZeroer:
             len(seg_addrs),
         )
 
+    def _build_meta(
+        self, addrs: list[int], strides: list[int], pages: list[int]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int]:
+        max_page = max(pages)
+        blk = min(1 << (max_page - 1).bit_length(), 1024)
+        return (
+            torch.tensor(addrs, dtype=torch.uint64, device=self.device),
+            torch.tensor(strides, dtype=torch.int64, device=self.device),
+            torch.tensor(pages, dtype=torch.int64, device=self.device),
+            (max_page + blk - 1) // blk,
+            blk,
+            len(addrs),
+        )
+
     def zero_block_ids(self, block_ids: list[int]) -> None:
         """Zero the KV cache memory for the given block IDs."""
-        if not block_ids or self._meta is None:
+        if not block_ids:
             return
+        if self._owned_meta is not None:
+            w, r = self._owned_world, self._owned_rank
+            slots = [b // w for b in block_ids if b % w == r]
+            if slots:
+                self._zero(self._owned_meta, slots)
+        if self._meta is not None:
+            self._zero(self._meta, block_ids)
+
+    def _zero(
+        self,
+        meta: tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int],
+        block_ids: list[int],
+    ) -> None:
         (
             seg_addrs,
             seg_block_strides,
@@ -240,7 +285,7 @@ class KVBlockZeroer:
             max_chunks,
             blk_size,
             n_segs,
-        ) = self._meta
+        ) = meta
         n_blocks = len(block_ids)
         idx = async_tensor_h2d(block_ids, device=self.device, dtype=torch.int64)
         grid = (n_blocks, n_segs, max_chunks)

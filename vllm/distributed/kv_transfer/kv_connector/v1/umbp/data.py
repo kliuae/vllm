@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from dataclasses import fields as dataclass_fields
 from enum import Enum
@@ -209,6 +209,7 @@ class UMBPNamespace:
         cls,
         vllm_config: Any,
         kv_cache_config: KVCacheConfig,
+        region_groups: Mapping[str, int] | None = None,
     ) -> UMBPNamespace:
         """Derive the namespace from a worker's per-layer KV cache config.
 
@@ -259,6 +260,9 @@ class UMBPNamespace:
         if speculative is not None:
             # Added only when set, so namespaces without a drafter are unchanged.
             fields["speculative"] = speculative
+        if region_groups:
+            # Split layouts store different bytes under the same block hashes.
+            fields["region_groups"] = sorted(region_groups.items())
         payload = json.dumps(
             fields, sort_keys=True, separators=(",", ":"), default=str
         ).encode()
@@ -281,12 +285,15 @@ class BlockIdentityCodec:
     pp_rank: int = 0
     pcp_rank: int = 0
     dcp_rank: int = 0
+    # Groups whose objects every TP rank reads under TP rank 0's key.
+    shared_group_ids: frozenset[int] = frozenset()
 
     def key(self, block_hash: bytes, group_id: int = 0) -> str:
+        tp_rank = 0 if group_id in self.shared_group_ids else self.tp_rank
         return self.key_for_namespace(
             block_hash,
             group_id,
-            (self.tp_rank, self.pcp_rank, self.dcp_rank, self.pp_rank),
+            (tp_rank, self.pcp_rank, self.dcp_rank, self.pp_rank),
         )
 
     def key_for_namespace(
@@ -383,9 +390,15 @@ class KVLayoutPlanner:
         self._physical_strides: dict[str, int] = {}
 
     @classmethod
-    def from_kv_cache_config(cls, config: KVCacheConfig) -> KVLayoutPlanner:
+    def from_kv_cache_config(
+        cls,
+        config: KVCacheConfig,
+        region_groups: Mapping[str, int] | None = None,
+    ) -> KVLayoutPlanner:
+        """``region_groups`` moves layers into objects of their own group id."""
+        region_groups = region_groups or {}
         layer_specs = {
-            layer: (group_id, spec)
+            layer: (region_groups.get(layer, group_id), spec)
             for group_id, group in enumerate(config.kv_cache_groups)
             if group.enable_kv_transfer
             for layer, spec in _layer_specs(group).items()

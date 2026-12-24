@@ -113,6 +113,16 @@ class _LookupContext:
     hashes: tuple[bytes, ...]
     objects: dict[int, list[tuple[bytes, tuple[str, ...]]]]
     keys: list[str]
+    # Keys after the groups' own: one shared object per looked-up block.
+    num_shared_keys: int = 0
+
+
+def full_attention_group_ids(kv_cache_config: KVCacheConfig) -> tuple[int, ...]:
+    return tuple(
+        group_id
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+        if isinstance(_unwrap_store_spec(group.kv_cache_spec), FullAttentionSpec)
+    )
 
 
 @dataclass(frozen=True)
@@ -182,6 +192,8 @@ class UMBPStoreConnectorScheduler:
         runtime: UMBPSchedulerHandle | None,
         codec: BlockIdentityCodec | None,
         topology: RankTopology | None = None,
+        *,
+        shared_group_id: int | None = None,
     ) -> None:
         self.block_size, resolved_hash_block_size = resolve_kv_cache_block_sizes(
             kv_cache_config, vllm_config
@@ -350,6 +362,26 @@ class UMBPStoreConnectorScheduler:
         self._event_publications_suppressed = 0
         self._num_workers = getattr(vllm_config.parallel_config, "world_size", 1)
         self._store_event_counter = 0
+        # Objects of the regions every TP rank holds identically, each stored
+        # beside the group's own object.
+        self._shared_group_id = shared_group_id
+        # The group whose blocks the shared objects belong to.
+        self._shared_owner_id = 0
+        if shared_group_id is not None:
+            owners = full_attention_group_ids(kv_cache_config)
+            if len(owners) != 1:
+                raise ValueError(
+                    "UMBP share_replicated_regions needs exactly one "
+                    f"full-attention KV cache group, got {owners}"
+                )
+            (self._shared_owner_id,) = owners
+        if shared_group_id is not None and (
+            self.enable_partial_hash_hits or self.hash_block_size != self.block_size
+        ):
+            raise ValueError(
+                "UMBP share_replicated_regions needs hash blocks equal to "
+                "scheduler blocks"
+            )
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         self._gpu_block_pool = gpu_block_pool
@@ -454,6 +486,15 @@ class UMBPStoreConnectorScheduler:
                     for index in range(0, len(group_hits), per_rank)
                 ]
             )
+        if context.num_shared_keys:
+            group_id = self._shared_owner_id
+            shared_hits = hits[offset : offset + context.num_shared_keys]
+            logical_hits_by_group[group_id] = [
+                own and shared
+                for own, shared in zip(
+                    logical_hits_by_group[group_id], shared_hits, strict=True
+                )
+            ]
         if self._lookup_coordinator is None:
             group_id = group_ids[0]
             group_hits = logical_hits_by_group[group_id]
@@ -532,8 +573,22 @@ class UMBPStoreConnectorScheduler:
                 group_objects.append((block_hash, rank_keys))
                 keys.extend(rank_keys)
             objects[group_id] = group_objects
+        num_shared_keys = 0
+        if self._shared_group_id is not None:
+            group_objects = objects[self._shared_owner_id]
+            keys.extend(
+                self.codec.key(block_hash, self._shared_group_id)
+                for block_hash, _ in group_objects
+            )
+            num_shared_keys = len(group_objects)
         return _LookupContext(
-            request, local_tokens, request.num_tokens, hashes, objects, keys
+            request,
+            local_tokens,
+            request.num_tokens,
+            hashes,
+            objects,
+            keys,
+            num_shared_keys,
         )
 
     def _coordinate_external_hits(
@@ -912,6 +967,13 @@ class UMBPStoreConnectorScheduler:
                     keys.append(self.codec.key(block_hash, group_id=group_id))
                     destinations.append(block_id)
                     groups.append(group_id)
+                    if (
+                        self._shared_group_id is not None
+                        and group_id == self._shared_owner_id
+                    ):
+                        keys.append(self.codec.key(block_hash, self._shared_group_id))
+                        destinations.append(block_id)
+                        groups.append(self._shared_group_id)
             return BlockLoadBatch(keys, destinations, groups, request.request_id)
         for group_index, group_id in enumerate(group_ids):
             group_block_size = self.group_block_sizes[group_id]
@@ -927,6 +989,16 @@ class UMBPStoreConnectorScheduler:
                 )
                 destinations.append(block_groups[group_index][block_index])
                 groups.append(group_id)
+        if self._shared_group_id is not None:
+            first, end = local_tokens // self.block_size, end_tokens // self.block_size
+            for block_index in range(first, end):
+                keys.append(
+                    self.codec.key(
+                        request.block_hashes[block_index], self._shared_group_id
+                    )
+                )
+                destinations.append(block_groups[0][block_index])
+                groups.append(self._shared_group_id)
         partial_tokens = end_tokens % self.block_size
         if partial_tokens and self.enable_partial_hash_hits:
             hash_index = end_tokens // self.hash_block_size - 1
@@ -1041,6 +1113,17 @@ class UMBPStoreConnectorScheduler:
                     else ()
                 )
                 block_sizes.append(group_block_size)
+                if (
+                    self._shared_group_id is not None
+                    and group_id == self._shared_owner_id
+                ):
+                    keys.append(self.codec.key(block_hash, self._shared_group_id))
+                    source_block_ids.append(block_ids[index])
+                    plan_group_ids.append(self._shared_group_id)
+                    block_hashes.append(block_hash)
+                    parent_block_hashes.append(None)
+                    token_ids_by_block.append(())
+                    block_sizes.append(group_block_size)
         return BlockStoreBatch(
             keys,
             source_block_ids,
@@ -1268,7 +1351,11 @@ class UMBPStoreConnectorScheduler:
     def _queue_event_objects(self, event: _StoreEvent) -> None:
         seen: set[tuple[int, bytes]] = set()
         for plan in event.iter_plans():
-            if plan.group_id is None or plan.block_hash is None:
+            if (
+                plan.group_id is None
+                or plan.block_hash is None
+                or plan.group_id >= len(self.kv_cache_config.kv_cache_groups)
+            ):
                 continue
             identity = (plan.group_id, plan.block_hash)
             if identity in seen or identity in event.result.failed_objects:

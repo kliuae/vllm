@@ -32,6 +32,31 @@ from .stats import UMBPStoreConnectorStats
 logger = init_logger(__name__)
 
 
+def without_groups(
+    plans: list[BlockTransferPlan] | BlockStoreBatch, groups: frozenset[int]
+) -> list[BlockTransferPlan] | BlockStoreBatch:
+    if not isinstance(plans, BlockStoreBatch):
+        return [plan for plan in plans if plan.group_id not in groups]
+    keep = [i for i, group_id in enumerate(plans.group_ids) if group_id not in groups]
+    if len(keep) == len(plans):
+        return plans
+    return replace(
+        plans,
+        **{
+            column: [getattr(plans, column)[i] for i in keep]
+            for column in (
+                "keys",
+                "block_ids",
+                "group_ids",
+                "block_hashes",
+                "parent_block_hashes",
+                "token_ids",
+                "block_sizes",
+            )
+        },
+    )
+
+
 @dataclass
 class _StoreBatch:
     event_id: int
@@ -50,11 +75,14 @@ class UMBPStoreConnectorWorker:
         codec: BlockIdentityCodec | None = None,
         report_failed_requests: bool = False,
         enable_kv_cache_events: bool = False,
+        skip_store_groups: frozenset[int] = frozenset(),
     ) -> None:
         self.runtime = runtime
         self.layout = layout
         self.codec = codec
         self.enable_kv_cache_events = enable_kv_cache_events
+        # Objects another rank stores under a key every rank reads.
+        self._skip_store_groups = skip_store_groups
         self._load_jobs: dict[str, dict[str | None, TransferJobState]] = {}
         self._store_jobs: dict[str, TransferJobState] = {}
         self._pending_stores: list[_StoreBatch] = []
@@ -221,6 +249,8 @@ class UMBPStoreConnectorWorker:
     def _submit_store_plans(
         self, plans: list[BlockTransferPlan] | BlockStoreBatch, request_id: str
     ) -> None:
+        if self._skip_store_groups:
+            plans = without_groups(plans, self._skip_store_groups)
         if not plans:
             return
         store_blocks = getattr(self.runtime, "store_blocks", None)

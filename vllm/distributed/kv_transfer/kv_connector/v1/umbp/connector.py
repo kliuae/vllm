@@ -26,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.simple_kv_offload.sizing import rank_replicated_layers
 
 from .data import (
     BlockIdentityCodec,
@@ -38,7 +39,7 @@ from .data import (
     UMBPNamespace,
 )
 from .runtime import UMBPRuntimeConfig, UMBPRuntimeFactory
-from .scheduler import UMBPStoreConnectorScheduler
+from .scheduler import UMBPStoreConnectorScheduler, full_attention_group_ids
 from .stats import UMBPStoreConnectorStats, UMBPStorePromMetrics
 from .worker import UMBPStoreConnectorWorker
 
@@ -127,7 +128,31 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 f"{runtime_config.mode} UMBP cannot restore draft-model KV cache "
                 f"groups {skipped_drafts}: they are not prefix-cacheable"
             )
+        # The regions every TP rank holds in full form objects of their own, with
+        # a group id past the real groups, and only TP rank 0 stores them.
+        share_replicated = bool(
+            runtime_config.options.get("share_replicated_regions", False)
+        )
+        if share_replicated and (
+            topology.rank_count != topology.tp_size or topology.dcp_size != 1
+        ):
+            raise ValueError(
+                "UMBP share_replicated_regions supports tensor parallelism only"
+            )
+        shared_group_id = (
+            len(kv_cache_config.kv_cache_groups) if share_replicated else None
+        )
         runtime = UMBPRuntimeFactory.build(runtime_config)
+        if share_replicated and not getattr(runtime, "shares_pool_across_ranks", False):
+            # Each embedded rank owns a private MORI pool, so no rank could read
+            # an object another rank stored.
+            raise ValueError(
+                "UMBP share_replicated_regions needs a pool shared by all ranks "
+                "(mode 'standalone')"
+            )
+        self._shared_group_ids = (
+            frozenset() if shared_group_id is None else frozenset({shared_group_id})
+        )
         self._runtime = runtime
         self._topology = topology
         self._store_submitted = False
@@ -137,16 +162,45 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_worker: UMBPStoreConnectorWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = UMBPStoreConnectorScheduler(
-                vllm_config, kv_cache_config, None, None, topology
+                vllm_config,
+                kv_cache_config,
+                None,
+                None,
+                topology,
+                shared_group_id=shared_group_id,
             )
             namespace = UMBPNamespace.configured(vllm_config)
             if namespace is not None:
                 self._bind_scheduler_namespace(namespace)
         else:
+            region_groups: dict[str, int] = {}
+            if shared_group_id is not None:
+                replicated = rank_replicated_layers(
+                    kv_cache_config, vllm_config, topology.tp_size
+                )
+                if not replicated:
+                    raise ValueError(
+                        "UMBP share_replicated_regions found no KV region that "
+                        "every TP rank holds in full"
+                    )
+                owners = {
+                    group_id
+                    for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+                    if replicated & set(group.layer_names)
+                }
+                if owners != set(full_attention_group_ids(kv_cache_config)):
+                    raise ValueError(
+                        "UMBP share_replicated_regions needs the replicated KV "
+                        "regions in the only full-attention KV cache group, got "
+                        f"groups {sorted(owners)}"
+                    )
+                region_groups.update(dict.fromkeys(replicated, shared_group_id))
             self._namespace = UMBPNamespace.from_vllm_config(
-                vllm_config, kv_cache_config
+                vllm_config, kv_cache_config, region_groups
             )
-            layout = KVLayoutPlanner.from_kv_cache_config(kv_cache_config)
+            layout = KVLayoutPlanner.from_kv_cache_config(
+                kv_cache_config, region_groups
+            )
             self.connector_worker = UMBPStoreConnectorWorker(
                 runtime.create_worker_handle(
                     self._namespace.value, topology, layout.describe(topology)
@@ -158,6 +212,9 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     vllm_config.kv_events_config
                     and vllm_config.kv_events_config.enable_kv_cache_events
                 ),
+                skip_store_groups=(
+                    self._shared_group_ids if topology.tp_rank else frozenset()
+                ),
             )
 
     def _codec(self, namespace: UMBPNamespace) -> BlockIdentityCodec:
@@ -168,6 +225,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             pp_rank=topology.pp_rank,
             pcp_rank=topology.pcp_rank,
             dcp_rank=topology.dcp_rank,
+            shared_group_ids=self._shared_group_ids,
         )
 
     def _bind_scheduler_namespace(self, namespace: UMBPNamespace) -> None:

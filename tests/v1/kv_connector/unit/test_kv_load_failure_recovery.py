@@ -48,6 +48,7 @@ def test_failed_receive_completion_honors_failure_policy(policy):
         (0, False),
     ]
     scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.has_pending_send.return_value = False
     scheduler.connector.take_events.return_value = ()
     block_pool = scheduler.kv_cache_manager.block_pool
     free_blocks_before = block_pool.get_num_free_blocks()

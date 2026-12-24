@@ -681,6 +681,16 @@ class KVConnectorBase_V1(ABC):
         """
         return False
 
+    def has_pending_send(self, request_id: str) -> bool:
+        """Whether request_finished retained this request for a send ACK.
+
+        Scheduler-side, queried after request_finished. This is distinct from
+        a consumer delaying free until a receive completes. Implementations
+        that can overlap asynchronous receives and sends must report sends
+        here so cancellation drains both directions before freeing blocks.
+        """
+        return False
+
     def take_events(self) -> Iterable["KVCacheEvent"]:
         """Take the KV cache events from the connector.
 

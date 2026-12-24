@@ -464,6 +464,13 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
             return delay_free, params
         return self.connector_scheduler.request_finished(request, block_ids)
 
+    def has_pending_send(self, request_id: str) -> bool:
+        assert self.connector_scheduler is not None
+        scheduler = self.connector_scheduler
+        return (
+            scheduler.is_producer and request_id in scheduler._deferred_send_deadlines
+        )
+
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)

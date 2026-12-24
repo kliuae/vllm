@@ -82,6 +82,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_heartbeat import
     MoRIIOHeartbeat,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_layout import (
+    BlockTransferOffsets,
     HeadLayout,
     LayerTransferGeometry,
     MambaOffsetTemplate,
@@ -89,7 +90,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_layout import (
     OwnedBlockLayout,
     apply_mamba_offset_template,
     build_mamba_offset_template,
-    compute_block_transfer_offsets,
     compute_head_slice_offsets,
     compute_mamba_conv_split_count,
     compute_mamba_slice_offsets,
@@ -103,6 +103,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_layout import (
     is_mla_cache_layer,
     iter_layer_registration_regions,
     kda_conv_ssm,
+    plan_block_transfer_offsets,
     validate_transfer_block_ids,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_tp_mapping import (
@@ -4178,6 +4179,7 @@ class MoRIIOConnectorWorker:
         remote_moriio_meta: MoRIIOAgentMetadata,
         remote_tp_size: int | None = None,
         remote_engine_id: EngineId | None = None,
+        block_plans: dict[tuple[Any, ...], BlockTransferOffsets] | None = None,
     ) -> tuple[list[int], list[int], list[int]]:
         """Compute transfer offsets for block data.
 
@@ -4189,6 +4191,8 @@ class MoRIIOConnectorWorker:
             remote_tp_size: Tensor parallel size of the remote engine. Falls
                 back to the locally recorded value when None.
             remote_engine_id: Id of the remote engine the blocks live on.
+            block_plans: Offsets already planned for these blocks, shared by
+                the layers of one request; filled in on a miss.
 
         Returns:
             Tuple of (local_offsets, remote_offsets, transfer_sizes)
@@ -4213,21 +4217,43 @@ class MoRIIOConnectorWorker:
                     f"{remote_owned.world} on the peer, so the producer needs TP "
                     f"{remote_owned.world}, got {self.world_size}"
                 )
-        local, remote, sizes = compute_block_transfer_offsets(
-            layer_name=layer_name,
-            kv_cache=self.kv_caches[layer_name],
-            layer_to_spec=self.layer_to_spec,
-            local_block_ids=local_block_ids,
-            remote_block_ids=remote_block_ids,
-            remote_num_blocks=remote_moriio_meta.num_blocks,
-            merge_fn=lambda local, remote, sizes: self.merge_contiguous_blocks(
-                local, remote, sizes, assume_sorted=False
+        kv_cache = self.kv_caches[layer_name]
+        remote_num_blocks = remote_moriio_meta.num_blocks
+        geometry = cast(
+            LayerTransferGeometry,
+            get_layer_transfer_geometry(
+                layer_name, kv_cache, self.layer_to_spec, remote_num_blocks
             ),
-            remote_owned=remote_owned,
         )
-        return self._apply_layer_mr_offsets(
-            layer_name, (local, remote, sizes), remote_moriio_meta, remote_engine_id
+        element_size = kv_cache.element_size()
+        plans: dict[tuple[Any, ...], BlockTransferOffsets] = (
+            {} if block_plans is None else block_plans
         )
+        key = (
+            geometry,
+            element_size,
+            remote_num_blocks,
+            remote_owned,
+            tuple(local_block_ids),
+            tuple(remote_block_ids),
+        )
+        if (plan := plans.get(key)) is None:
+            plan = plans[key] = plan_block_transfer_offsets(
+                layer_name,
+                geometry,
+                element_size,
+                local_block_ids,
+                remote_block_ids,
+                remote_num_blocks,
+                remote_owned,
+            )
+        local, remote, sizes = plan
+        if self.kv_layer_mr_offset:
+            local = local + self.kv_layer_mr_offset[layer_name]
+            remote = remote + self._remote_layer_mr_offset(
+                layer_name, remote_moriio_meta, remote_engine_id
+            )
+        return local.tolist(), remote.tolist(), sizes.tolist()
 
     def _compute_dcp_run_offsets(
         self,

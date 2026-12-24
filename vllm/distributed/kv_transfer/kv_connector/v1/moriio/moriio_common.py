@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import msgspec
+import numpy as np
 import regex as re
 import torch
 import zmq
@@ -133,6 +134,11 @@ class RemoteAllocInfo:
         TransferOffsetsKey,
         tuple[list[int], list[int], list[int]],
     ] = field(default_factory=dict)
+    # Whole-block offsets before each layer's region base, keyed by geometry
+    # and block ids, so the layers of one geometry plan them once.
+    block_plans: dict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray]] = (
+        field(default_factory=dict)
+    )
 
 
 class ROLE(Enum):

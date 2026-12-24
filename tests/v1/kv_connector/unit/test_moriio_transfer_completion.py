@@ -29,6 +29,9 @@ if not (current_platform.is_rocm() and mori_available):
 moriio_common = importlib.import_module(
     "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common"
 )
+moriio_connector = importlib.import_module(
+    "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector"
+)
 moriio_engine = importlib.import_module(
     "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine"
 )
@@ -227,3 +230,58 @@ def test_native_wait_after_a_failure_waits_for_in_flight_statuses_unless_fail_fa
         wrapper.waiting_for_transfer_complete([_bad(), late], fail_fast=fail_fast)
     assert wait_all.call_count == (1 if fail_fast else 3)
     assert late.Succeeded() is not fail_fast
+
+
+@pytest.mark.parametrize("submit_started", [False, True])
+def test_decode_cancel_fails_only_an_unsubmitted_write(submit_started, monkeypatch):
+    """Prefill has no request for this transfer, as when it was cancelled before
+    it reached the engine, so only this cancel lets decode free its blocks."""
+    prefill_socket = Mock()
+    decode = moriio_connector.MoRIIOConnectorScheduler.__new__(
+        moriio_connector.MoRIIOConnectorScheduler
+    )
+    vars(decode).update(
+        is_producer=False,
+        mode=moriio_common.MoRIIOMode.WRITE,
+        tp_size=1,
+        dp_rank=0,
+        host_ip="10.0.0.1",
+        side_notify_port=7300,
+        paths={"tcp://10.0.0.2:7200": prefill_socket},
+        transfer_id_to_request_id={"tx": "req"},
+        _write_recvs_in_flight={"req": False},
+    )
+    params = {
+        "transfer_id": "tx",
+        "remote_host": "10.0.0.2",
+        "remote_notify_port": 7200,
+    }
+    decode.request_finished(
+        SimpleNamespace(
+            request_id="req",
+            status=moriio_connector.RequestStatus.FINISHED_ABORTED,
+            kv_transfer_params=params,
+        ),
+        [],
+    )
+    prefill_socket.send.assert_called_once()
+
+    wrapper = MoRIIOWrapper()
+    wrapper.send_notify = Mock()
+    worker = Mock(moriio_wrapper=wrapper, world_size=1, pp_size=1)
+    wrapper.writer = moriio_engine.MoRIIOWriter(worker)
+    if submit_started:
+        wrapper.writer._transfer_states["tx"] = moriio_common.WriteTransferState(
+            submit_started=True
+        )
+    monkeypatch.setattr(moriio_engine, "get_role", lambda: moriio_common.ROLE.PRODUCER)
+    wrapper._handle_message(prefill_socket.send.call_args.args[0])
+
+    if submit_started:
+        # write_done follows, and decode keeps its blocks until then.
+        wrapper.send_notify.assert_not_called()
+    else:
+        wrapper.send_notify.assert_called_once_with(
+            "tx", "10.0.0.1", 7300, message_type="write_failed"
+        )
+    assert wrapper.writer._is_transfer_terminal("tx") is not submit_started

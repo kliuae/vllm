@@ -1097,7 +1097,13 @@ class MoRIIOConnectorScheduler:
         serialized_data = msgpack.dumps(data)
         self.paths[path].send(serialized_data)
 
-    def _send_transfer_release(self, transfer_id: TransferId, host: str, port: int):
+    def _send_transfer_release(
+        self,
+        transfer_id: TransferId,
+        host: str,
+        port: int,
+        cancel_fields: dict[str, Any] | None = None,
+    ):
         path = make_zmq_path("tcp", host, port)
         if path not in self.paths:
             ctx = zmq.Context.instance()
@@ -1111,17 +1117,24 @@ class MoRIIOConnectorScheduler:
         # prefill rank on behalf of all decode ranks. It is the only ACK the
         # prefill rank gets, so advertise a single consumer
         # (get_moriio_expected_ack_count).
-        self.paths[path].send(
-            msgpack.dumps(
-                {
-                    "type": "release",
-                    "transfer_id": transfer_id,
-                    "consumer_tp_size": 1,
-                }
-            )
-        )
+        message = {
+            "type": "release",
+            "transfer_id": transfer_id,
+            "consumer_tp_size": 1,
+        }
+        if cancel_fields is not None:
+            message |= {"type": "write_cancel", **cancel_fields}
+        self.paths[path].send(msgpack.dumps(message))
 
-    def _release_write_prefill_blocks(self, request_id: ReqId, params: dict[str, Any]):
+    def _release_write_prefill_blocks(
+        self, request_id: ReqId, params: dict[str, Any], cancel: bool = False
+    ):
+        """Tell every prefill rank that decode needs no KV for this request.
+
+        With `cancel`, decode has already sent its allocation, so a WRITE into
+        it may have started. Each prefill rank then stops the transfer only if
+        it has submitted nothing, and reports that to the paired decode rank.
+        """
         transfer_id = params.get("transfer_id")
         if transfer_id is None:
             logger.warning(
@@ -1160,7 +1173,18 @@ class MoRIIOConnectorScheduler:
             target_port = remote_notify_port + get_port_offset(
                 local_dp_rank, tp_index, peer_tp_size
             )
-            self._send_transfer_release(transfer_id, remote_host, target_port)
+            if not cancel:
+                self._send_transfer_release(transfer_id, remote_host, target_port)
+                continue
+            cancel_fields = {
+                "consumer_tp_size": self.tp_size,
+                "notify_host": self.host_ip,
+                "notify_port": int(self.side_notify_port)
+                + get_port_offset(self.dp_rank, tp_index, self.tp_size),
+            }
+            self._send_transfer_release(
+                transfer_id, remote_host, target_port, cancel_fields
+            )
 
     def update_state_after_alloc(
         self,
@@ -1898,6 +1922,11 @@ class MoRIIOConnectorScheduler:
                 return False, None
             if request_id in self._write_recvs_in_flight:
                 self._write_recvs_in_flight[request_id] = True
+                # The prefill's own request may have been cancelled before it
+                # reached the engine, which then never reports this transfer.
+                self._release_write_prefill_blocks(
+                    request_id, params or {}, cancel=True
+                )
             else:
                 self.unmap_request_id(request_id, transfer_id=transfer_id)
         else:
@@ -2325,6 +2354,7 @@ class MoRIIOConnectorWorker:
             dp_rank=self.dp_rank,
             transfer_timeout=self.moriio_config.transfer_timeout,
         )
+        self.moriio_wrapper.writer = self._writer
         self.moriio_wrapper.set_moriio_engine(self.moriio_engine)
         backend = (
             BackendType.XGMI

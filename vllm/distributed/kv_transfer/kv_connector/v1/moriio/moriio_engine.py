@@ -212,33 +212,54 @@ class MoRIIOWriter:
             self._resolve_notify_endpoint(meta, rank)
             for rank in range(max(meta.remote_dp_size, 1))
         ]
+        if not self._abort_unsubmitted(meta.transfer_id, endpoints):
+            return False
+        logger.debug("Cancelled unsubmitted WRITE for request %s", request_id)
+        return True
+
+    def cancel_from_decode(self, data: dict[str, Any]) -> None:
+        """Handle a decode rank's request to stop a transfer.
+
+        The prefill request may be unknown here, because it was cancelled
+        before it reached the engine or has yet to arrive. If a submit has
+        started, the usual completion report answers decode instead.
+        """
+        if supports_zero_submit_abort(
+            self.worker.world_size, int(data["consumer_tp_size"]), self.worker.pp_size
+        ):
+            self._abort_unsubmitted(
+                data["transfer_id"], [(data["notify_host"], data["notify_port"])]
+            )
+
+    def _abort_unsubmitted(
+        self, transfer_id: TransferId, endpoints: list[tuple[str, int]]
+    ) -> bool:
         wrapper = self.worker.moriio_wrapper
         with self._write_state_lock:
-            state = self._transfer_states.get(meta.transfer_id)
+            state = self._transfer_states.get(transfer_id)
             if state is not None and state.submit_started:
                 return False
-            info = wrapper.done_remote_allocate_req_dict.get(meta.transfer_id)
+            info = wrapper.done_remote_allocate_req_dict.get(transfer_id)
             if info is not None and info.completion_notified:
                 return False
             with wrapper.lock:
-                if wrapper._is_transfer_terminal_locked(meta.transfer_id):
+                if wrapper._is_transfer_terminal_locked(transfer_id):
                     return False
                 if state is not None:
                     # Queued tasks retain this object even after the bounded
                     # terminal-ID history forgets this transfer.
                     state.cancelled = True
-                wrapper._mark_transfer_terminal_locked(meta.transfer_id)
-                wrapper.done_remote_allocate_req_dict.pop(meta.transfer_id, None)
-                wrapper.done_req_ids.append(MoRIIOTransferAck(meta.transfer_id))
-        self._clear_transfer_state(meta.transfer_id)
+                wrapper._mark_transfer_terminal_locked(transfer_id)
+                wrapper.done_remote_allocate_req_dict.pop(transfer_id, None)
+                wrapper.done_req_ids.append(MoRIIOTransferAck(transfer_id))
+        self._clear_transfer_state(transfer_id)
         for host, port in endpoints:
             try:
                 wrapper.send_notify(
-                    meta.transfer_id, host, port, message_type="write_failed"
+                    transfer_id, host, port, message_type="write_failed"
                 )
             except Exception:
-                logger.exception("Failed to notify aborted WRITE %s", meta.transfer_id)
-        logger.debug("Cancelled unsubmitted WRITE for request %s", request_id)
+                logger.exception("Failed to notify aborted WRITE %s", transfer_id)
         return True
 
     def is_scheduled(self, transfer_id: TransferId, layer_name: str) -> bool:
@@ -1067,6 +1088,8 @@ class MoRIIOWrapper:
         self.remote_memory_metadata = None
         self.local_memory_registered = False
         self.local_memory_metadata = None
+        # Answers a decode rank's cancel; the connector worker sets it.
+        self.writer: MoRIIOWriter | None = None
         self.transfer_status: list[Any] = []
         self.remote_engine_ip: str | None = None
         self.notify_port: int | None = None
@@ -1420,6 +1443,10 @@ class MoRIIOWrapper:
             self._handle_write_failed_message(data)
         elif message_type == "release":
             self._handle_release_message(data)
+        elif message_type == "write_cancel":
+            assert get_role() == ROLE.PRODUCER, "Only prefill can cancel a WRITE"
+            assert self.writer is not None
+            self.writer.cancel_from_decode(data)
         else:
             raise MoRIIOError(f"Unhandled structured message type: {message_type}")
 

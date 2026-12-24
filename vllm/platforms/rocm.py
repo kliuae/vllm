@@ -717,6 +717,17 @@ class RocmPlatform(Platform):
         pass
 
     @classmethod
+    def get_kv_cache_config_builder_cls(cls, vllm_config: "VllmConfig") -> str:
+        # MiniMax-M3's rank-owned index cache needs each index layer's pages in one
+        # run; under a block-outermost layout its builder keeps them so.
+        if os.environ.get("VLLM_M31_INDEX_RANK_OWNED") == "1":
+            return (
+                "vllm.models.minimax_m3.amd.kv_cache_builder."
+                "RankOwnedIndexKVCacheConfigBuilder"
+            )
+        return super().get_kv_cache_config_builder_cls(vllm_config)
+
+    @classmethod
     def is_pin_memory_available(cls) -> bool:
         if in_wsl():
             version = _get_wsl_kernel_version()

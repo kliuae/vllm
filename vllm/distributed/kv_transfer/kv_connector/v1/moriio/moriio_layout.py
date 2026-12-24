@@ -531,9 +531,14 @@ def plan_block_transfer_offsets(
     remote_block_ids: list[int],
     remote_num_blocks: int,
     remote_owned: OwnedBlockLayout | None = None,
+    remote_block_bytes: int | None = None,
 ) -> BlockTransferOffsets:
     """Merged (local, remote, size) byte offsets of whole-block copies,
-    relative to the layer's region, so layers of one geometry can share them."""
+    relative to the layer's region, so layers of one geometry can share them.
+
+    `remote_block_bytes` is the peer's distance between blocks of this layer,
+    when its layout differs from this side's.
+    """
     validate_transfer_block_ids(
         local_block_ids, remote_block_ids, geometry.num_blocks, remote_num_blocks
     )
@@ -550,8 +555,20 @@ def plan_block_transfer_offsets(
         keep = owner == remote_owned.rank
         local, remote = local[keep], remote[keep]
     block_bytes = element_size * geometry.block_stride
+    if remote_owned is not None:
+        # Owned slots hold whole pages back to back.
+        remote_bytes = geometry.block_len
+    elif remote_block_bytes is not None:
+        remote_bytes = remote_block_bytes
+    else:
+        remote_bytes = block_bytes
+    if per_block == 2 and remote_bytes != block_bytes:
+        raise ValueError(
+            f"Layer {layer_name} keeps K and V apart, so its blocks are placed "
+            "only at this side's block stride"
+        )
     local = local * block_bytes
-    remote = remote * block_bytes
+    remote = remote * remote_bytes
     if per_block == 2:
         assert geometry.local_kv_stride is not None
         assert geometry.remote_kv_stride is not None
@@ -593,6 +610,7 @@ def compute_block_transfer_offsets(
     remote_block_ids: list[int],
     remote_num_blocks: int,
     remote_owned: OwnedBlockLayout | None = None,
+    remote_block_bytes: int | None = None,
 ) -> tuple[list[int], list[int], list[int]]:
     geometry = cast(
         LayerTransferGeometry,
@@ -608,6 +626,7 @@ def compute_block_transfer_offsets(
         remote_block_ids,
         remote_num_blocks,
         remote_owned,
+        remote_block_bytes,
     )
     return local.tolist(), remote.tolist(), sizes.tolist()
 

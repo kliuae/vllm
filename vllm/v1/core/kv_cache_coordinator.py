@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import NamedTuple
 
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -18,6 +19,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SingleTypeKVCacheManager,
     get_manager_for_kv_cache_spec,
+    hits_need_only_request_tail,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -28,6 +30,8 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
 )
 from vllm.v1.request import Request
+
+logger = init_logger(__name__)
 
 
 def _validate_prefix_cache_retention_interval(
@@ -774,6 +778,16 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 for gid in group.group_ids:
                     self.single_type_managers[gid].use_eagle = True
 
+        for group in self.attention_groups:
+            if hits_need_only_request_tail(group.spec):
+                assert self.retention_interval == 0
+                logger.info(
+                    "Drafter prefix hits need only the request's last window "
+                    "(groups %s, window %d, retention interval 0).",
+                    group.group_ids,
+                    group.spec.sliding_window,
+                )
+
     def _align_cacheable(self, num_tokens: int) -> int:
         """Largest prefix of ``num_tokens`` a future cache hit could match.
 
@@ -802,6 +816,13 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 + manager.block_size,
             )
         return cached_num_computed_tokens
+
+    def _request_tail(
+        self, spec: KVCacheSpec, max_cache_hit_length: int
+    ) -> dict[str, int]:
+        if not hits_need_only_request_tail(spec):
+            return {}
+        return {"num_request_tokens": max_cache_hit_length + 1}
 
     def find_longest_cache_hit(
         self,
@@ -897,6 +918,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                     pcp_world_size=self.single_type_managers[
                         first_group_id
                     ].pcp_world_size,
+                    **self._request_tail(spec, max_cache_hit_length),
                 )
                 if drop_eagle_block:
                     eagle_verified.add(idx)
@@ -979,6 +1001,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 alignment_tokens=self._cache_hit_alignment_tokens,
                 dcp_world_size=manager.dcp_world_size,
                 pcp_world_size=manager.pcp_world_size,
+                **self._request_tail(spec, max_cache_hit_length),
             )
             for gid, blks in zip(group_ids, blocks):
                 hit_blocks[gid] = blks

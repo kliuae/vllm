@@ -1017,13 +1017,12 @@ class BlockPool:
             need[block.block_id % _RESIDUES] += 1
         if cow_position is not None:
             need[cow_position % _RESIDUES] += 1
-        total = sum(need)
-        # Compared with get_num_free_blocks() (4 x the smallest queue), this passes
-        # only if the busiest queue's share fits the smallest queue. It equals the
-        # block count when the blocks spread evenly over the queues (one contiguous
-        # run of positions), and exceeds it when evictable hits are not contiguous
-        # (duplicate cached blocks) or a CoW block repeats a position.
-        return total + _RESIDUES * (max(need) - (total + _RESIDUES - 1) // _RESIDUES)
+        # The coordinator sums this over the KV cache groups and compares the sum with
+        # get_num_free_blocks() (4 x the smallest queue). Groups of a hybrid model
+        # extend a request at the same positions and so take from the same queue, so
+        # each group counts 4 x its busiest queue: the sum then fits only if every
+        # queue holds what all groups take from it.
+        return _RESIDUES * max(need)
 
     def get_usage(self) -> float:
         """Get the KV cache usage.

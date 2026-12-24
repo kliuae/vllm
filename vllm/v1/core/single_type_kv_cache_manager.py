@@ -238,7 +238,11 @@ class SingleTypeKVCacheManager(ABC):
             # NOTE: With speculative decoding, request's blocks may be allocated
             # for draft tokens which are later rejected. In this case,
             # num_required_blocks may be smaller than num_req_blocks.
-            return max(num_required_blocks - num_req_blocks, 0)
+            num_new_blocks = max(num_required_blocks - num_req_blocks, 0)
+            residue_blocks = self.block_pool.residue_blocks_to_allocate(
+                (), num_req_blocks, num_new_blocks, None
+            )
+            return num_new_blocks if residue_blocks is None else residue_blocks
 
         num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
         num_local_computed_blocks = len(new_computed_blocks) + num_req_blocks
@@ -533,7 +537,11 @@ class SingleTypeKVCacheManager(ABC):
         # retention: every position a replaying sibling can resume at (see
         # ``replay_boundaries``) and any detected shared-prefix junction.
         reachable_boundaries = [*replay_boundaries]
-        if request.shared_prefix_boundary:
+        if request.shared_prefix_boundary and not hits_need_only_request_tail(
+            self.kv_cache_spec
+        ):
+            # A request-tail group can hold unloaded blocks below its hit; only
+            # the replay boundary's window is known to be filled.
             reachable_boundaries.append(request.shared_prefix_boundary)
             if self.use_eagle:
                 # A sibling that diverges right after the junction cannot use
@@ -967,6 +975,11 @@ class RSWAManager(FullAttentionManager):
         self._remove_blocks_in_range(request_id, first_gap_block, last_gap_block)
 
 
+def hits_need_only_request_tail(spec: KVCacheSpec) -> bool:
+    """Whether the group is a DFlash / DSpark drafter's sliding window."""
+    return isinstance(spec, SlidingWindowSpec) and spec.is_draft
+
+
 class SlidingWindowManager(SingleTypeKVCacheManager):
     def __init__(self, kv_cache_spec: SlidingWindowSpec, **kwargs) -> None:
         super().__init__(kv_cache_spec, **kwargs)
@@ -1001,6 +1014,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         pcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         assert isinstance(kv_cache_spec, SlidingWindowSpec), (
             "SlidingWindowManager can only be used for sliding window groups"
@@ -1017,6 +1031,17 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
             alignment_tokens=alignment_tokens,
         )
+
+        if num_request_tokens is not None:
+            assert not drop_eagle_block and alignment_tokens == kv_cache_spec.block_size
+            return cls._find_request_tail_hit(
+                block_hashes,
+                max_length // kv_cache_spec.block_size,
+                kv_cache_group_ids,
+                block_pool,
+                kv_cache_spec,
+                num_request_tokens,
+            )
 
         # The number of contiguous blocks needed for a prefix cache hit.
         sliding_window_contiguous_blocks = cls._contiguous_blocks_for_hit(
@@ -1086,6 +1111,41 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
                     computed.pop()
         hit_length = len(computed_blocks[0]) * block_size
         return computed_blocks, hit_length
+
+    @classmethod
+    def _find_request_tail_hit(
+        cls,
+        block_hashes: BlockHashList,
+        max_num_blocks: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        kv_cache_spec: SlidingWindowSpec,
+        num_request_tokens: int,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        """Longest hit of a drafter that reads only the request's last window.
+
+        Blocks before that window stay null. The blocks checked are the ones
+        `reachable_block_mask` keeps for the request's own replay boundary, so
+        a block that was never filled is never stored.
+        """
+        block_size = kv_cache_spec.block_size
+        window_blocks = cls._contiguous_blocks_for_hit(
+            kv_cache_spec.sliding_window, block_size, False
+        )
+        window_start = (num_request_tokens - 1) // block_size - window_blocks
+        num_blocks = min(max(window_start, 0), max_num_blocks)
+        computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
+            [block_pool.null_block] * num_blocks for _ in kv_cache_group_ids
+        )
+        while num_blocks < max_num_blocks and (
+            cached_block := block_pool.get_cached_block(
+                block_hashes[num_blocks], kv_cache_group_ids
+            )
+        ):
+            for computed, cached in zip(computed_blocks, cached_block):
+                computed.append(cached)
+            num_blocks += 1
+        return computed_blocks, num_blocks * block_size
 
     @classmethod
     def reachable_block_mask(

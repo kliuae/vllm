@@ -176,6 +176,17 @@ class MoRIIOAgentMetadata(
     # Layer name -> OwnedBlockLayout wire form: the peer keeps only its own
     # blocks of these layers, so a producer writes those pages and no others.
     owned_block_layouts: dict[str, list[int]] = {}
+    # Layer name -> bytes from one block to the next in its region, for layers
+    # kept at every block id. A producer places whole blocks at these strides,
+    # which differ from its own when the peer keeps a block's layers side by
+    # side (a block-outermost layout).
+    block_strides: dict[str, int] = {}
+    # Layer name -> transfer group. A window group's block list holds only the
+    # destinations of the request's last prompt blocks, the ones past
+    # full_transfer_group's prefix hit that the sliding window still reads.
+    transfer_groups_by_layer: dict[str, int] = {}
+    window_transfer_groups: list[int] = []
+    full_transfer_group: int = 0
 
 
 class RoleManager:
@@ -521,10 +532,14 @@ class MoRIIOConstants:
 
     # ZMQ message types
     GET_META_MSG = b"get_meta_msg"
-    # Prefix of a metadata request's ZMQ routing id. A consumer with block-owned
-    # layers serves only requests that carry it: an older producer would write
-    # every page at its block id instead of its owner's slot.
-    HANDSHAKE_VERSION = b"moriio-handshake/2:"
+    # Prefix of a metadata request's ZMQ routing id, carrying the producer's
+    # protocol version. A consumer with block-owned layers needs version 2 or
+    # later: an older producer would write every page at its block id instead
+    # of its owner's slot. A consumer with window groups or a block-outermost
+    # layout needs version 3: an older producer would write window layers into
+    # full-attention blocks and place blocks at its own strides.
+    HANDSHAKE_PREFIX = b"moriio-handshake/"
+    HANDSHAKE_VERSION = b"moriio-handshake/3:"
     POP_DONE_RECV = b"pop_done_recv"
     OVER = b"OVER"
     COMPLETION_PREFIX = "cmpl"
@@ -808,3 +823,80 @@ def zmq_ctx(
     finally:
         if ctx is not None:
             ctx.destroy(linger=0)
+
+
+def handshake_version(identity: bytes) -> int:
+    """Protocol version in a metadata request's routing id; 1 when absent."""
+    prefix = MoRIIOConstants.HANDSHAKE_PREFIX
+    if not identity.startswith(prefix):
+        return 1
+    version, sep, _ = identity[len(prefix) :].partition(b":")
+    return int(version) if sep and version.isdigit() else 1
+
+
+def required_producer_version(
+    metadata: MoRIIOAgentMetadata, block_outermost: bool
+) -> int:
+    """Oldest producer protocol that fills this consumer's KV cache right."""
+    if metadata.window_transfer_groups or block_outermost:
+        return 3
+    return 2 if metadata.owned_block_layouts else 1
+
+
+def validate_peer_transfer_groups(
+    local_groups_by_layer: dict[str, int],
+    local_window_groups: list[int],
+    has_mamba: bool,
+    peer: MoRIIOAgentMetadata,
+) -> None:
+    """Raise ValueError when this producer cannot fill the consumer's groups.
+
+    A consumer window group gets the producer's last prompt blocks, so the
+    producer must hold every layer's prompt blocks in one full-attention group.
+    A producer with window groups of its own writes them only into a consumer
+    that groups the layers the same way.
+    """
+    peer_groups = peer.transfer_groups_by_layer
+    if not peer_groups:
+        if local_window_groups or peer.window_transfer_groups:
+            raise ValueError(
+                "the consumer does not advertise its cache groups; run the "
+                "same vLLM version on both sides"
+            )
+        return
+    missing = sorted(set(local_groups_by_layer) - set(peer_groups))
+    if missing:
+        raise ValueError(
+            f"{len(missing)} layers held here have no KV cache on the consumer, "
+            f"e.g. {missing[0]}"
+        )
+    if local_window_groups:
+        if any(peer_groups[name] != g for name, g in local_groups_by_layer.items()) or (
+            sorted(local_window_groups) != sorted(peer.window_transfer_groups)
+        ):
+            raise ValueError(
+                "this producer keeps sliding-window groups and the consumer "
+                "groups the layers differently; pass "
+                "--disable-hybrid-kv-cache-manager to the producer"
+            )
+        return
+    if not peer.window_transfer_groups:
+        return
+    if len(set(local_groups_by_layer.values())) != 1:
+        raise ValueError(
+            "the consumer keeps sliding-window groups, which a producer fills "
+            "only from a single full-attention group; this one has "
+            f"{len(set(local_groups_by_layer.values()))}"
+        )
+    if has_mamba or (peer.dcp_size or 1) > 1:
+        raise ValueError(
+            "the consumer keeps sliding-window groups, which are written only "
+            "without mamba layers and without DCP on the consumer"
+        )
+    if peer.full_transfer_group in peer.window_transfer_groups or (
+        peer.full_transfer_group not in set(peer_groups.values())
+    ):
+        raise ValueError(
+            f"the consumer's reference group {peer.full_transfer_group} is not "
+            "a full-attention group"
+        )

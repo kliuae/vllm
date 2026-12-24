@@ -59,11 +59,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     get_peer_zmq_from_request_id,
     get_port_offset,
     get_role,
+    handshake_version,
     parse_moriio_zmq_address,
     pod_index,
+    required_producer_version,
     resolve_host_ip,
     set_role,
     supports_zero_submit_abort,
+    validate_peer_transfer_groups,
     zmq_ctx,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_compat import (
@@ -739,8 +742,14 @@ class MoRIIOConnectorScheduler:
                     f"cache group manager(s): {sorted(set(unsupported))}. Pass "
                     "--disable-hybrid-kv-cache-manager to run without HMA."
                 )
-            # Sliding-window MLA slots are MLA latents — WRITE handles them.
-            if self.mode == MoRIIOMode.WRITE and any(
+            # Sliding-window MLA slots are MLA latents — WRITE handles them. A
+            # producer without mamba layers writes other window groups into a
+            # consumer that groups its layers the same way (the handshake checks),
+            # and the consumer receives them as their real blocks.
+            if (
+                self.mode == MoRIIOMode.WRITE
+                and self._has_mamba
+            ) and any(
                 issubclass(group_manager_cls(g), SlidingWindowManager)
                 and not any(
                     isinstance(spec, MLAAttentionSpec)
@@ -771,13 +780,44 @@ class MoRIIOConnectorScheduler:
         self._group_block_sizes = [
             group_block_size(g) for g in kv_cache_config.transfer_groups
         ]
+        # Without mamba layers, WRITE hands over a sliding window's last prompt
+        # blocks. The producer picks them by prompt position, so the lookahead
+        # blocks past the prompt are never read, and the consumer lists its real
+        # blocks (_window_write_blocks).
+        window_write = (
+            self.mode == MoRIIOMode.WRITE
+            and not self._has_mamba
+            and any(bps != 0 for bps in self.blocks_per_sw)
+        )
+        self._window_write = (
+            window_write and not self.kv_transfer_config.is_kv_producer
+        )
+        self._full_transfer_group = next(
+            (
+                group_id
+                for group_id, g in enumerate(kv_cache_config.transfer_groups)
+                if issubclass(group_manager_cls(g), FullAttentionManager)
+            ),
+            0,
+        )
+        if window_write and (
+            len(set(self._group_block_sizes)) != 1
+            or vllm_config.parallel_config.decode_context_parallel_size > 1
+            or self.blocks_per_sw[self._full_transfer_group] != 0
+        ):
+            raise NotImplementedError(
+                "MoRIIO WRITE transfers sliding-window groups only with one block "
+                "size across groups, a full-attention group and no DCP; pass "
+                "--disable-hybrid-kv-cache-manager"
+            )
         # The WRITE-mode prompt-block clamp only covers full-attention groups, so
         # MoRIIO + speculative decoding is not yet safe on sliding-window /
-        # hybrid models. TODO: lift once SWA + spec is validated end-to-end.
+        # hybrid models, except on the window path.
         if (
             self.mode == MoRIIOMode.WRITE
             and vllm_config.speculative_config is not None
             and any(bps != 0 for bps in self.blocks_per_sw)
+            and not window_write
         ):
             raise NotImplementedError(
                 "MoRIIO with speculative decoding is not yet supported for "
@@ -1405,7 +1445,11 @@ class MoRIIOConnectorScheduler:
 
                     block_notify_list: list[int] | list[list[int]]
                     num_skip_blocks = 0
-                    if self._has_mamba or self._is_hma_required:
+                    if self._window_write:
+                        block_notify_list, num_skip_blocks = (
+                            self._window_write_blocks(request, blocks)
+                        )
+                    elif self._has_mamba or self._is_hma_required:
                         block_notify_list = list(
                             self._clamp_to_prompt_blocks(
                                 request, blocks.get_block_ids()
@@ -1457,6 +1501,40 @@ class MoRIIOConnectorScheduler:
             # Only trigger 1 KV transfer per request.
 
             params["do_remote_prefill"] = False
+
+    def _window_write_blocks(
+        self, req: "Request", blocks: "KVCacheBlocks"
+    ) -> tuple[list[list[int]], int]:
+        """Destination blocks per transfer group, and the prefix-cache hit.
+
+        Full-attention groups list the prompt's blocks, the first `num_skip`
+        of which already hold this KV from the local prefix cache. A
+        sliding-window group lists its real blocks of the prompt past the hit:
+        the window's tail, which ends at the last prompt block.
+        """
+        groups = self.kv_cache_config.select_transfer_block_ids(blocks.blocks)
+        full = groups[self._full_transfer_group]
+        num_prompt_blocks = min(
+            len(full),
+            cdiv(
+                req.num_prompt_tokens,
+                self._group_block_sizes[self._full_transfer_group],
+            ),
+        )
+        num_skip = 0
+        while num_skip < num_prompt_blocks and full[num_skip].block_hash is not None:
+            num_skip += 1
+        block_ids = [
+            [
+                block.block_id
+                for block in group[num_skip:num_prompt_blocks]
+                if not block.is_null
+            ]
+            if self.blocks_per_sw[g]
+            else [block.block_id for block in group[:num_prompt_blocks]]
+            for g, group in enumerate(groups)
+        ]
+        return block_ids, num_skip
 
     def _clamp_to_prompt_blocks(self, req: "Request", block_ids: BlockIds) -> BlockIds:
         """Drop trailing speculative-lookahead blocks the consumer never
@@ -2107,6 +2185,19 @@ class MoRIIOConnectorWorker:
         }
         # we transfer by layer, but store by kv cache group
         self.layer_to_group = dict(kv_cache_config.transfer_group_index_by_layer)
+        self.window_transfer_groups = [
+            group_id
+            for group_id, group in enumerate(kv_cache_config.transfer_groups)
+            if group_sliding_window(group)
+        ]
+        self.full_transfer_group = next(
+            (
+                group_id
+                for group_id, group in enumerate(kv_cache_config.transfer_groups)
+                if issubclass(group_manager_cls(group), FullAttentionManager)
+            ),
+            0,
+        )
         self._transfer_layer_names = set(self.layer_to_group)
         self._single_kv_cache_group = len(kv_cache_config.kv_cache_groups) == 1
         attn_transfer_group_ids, mamba_transfer_group_ids = _split_kv_cache_group_kinds(
@@ -2524,6 +2615,7 @@ class MoRIIOConnectorWorker:
         tp_rank: int,
         dp_rank: int,
         layer_name_to_local_kv_cache_metadata: dict,
+        min_producer_version: int = 1,
     ):
         """Background thread for getting new MoRIIO handshakes."""
         encoder = msgspec.msgpack.Encoder()
@@ -2550,13 +2642,13 @@ class MoRIIOConnectorWorker:
                     logger.error("Connection listener got unexpected message")
                     raise HandshakeError("handshake failed, unexpected msg type")
                 elif msg == MoRIIOConstants.GET_META_MSG:
-                    if metadata.owned_block_layouts and not identity.startswith(
-                        MoRIIOConstants.HANDSHAKE_VERSION
-                    ):
+                    if handshake_version(identity) < min_producer_version:
                         logger.error(
-                            "MoRIIO handshake refused: the producer predates "
-                            "block-owned layers; run the same vLLM version on "
-                            "both sides"
+                            "MoRIIO handshake refused: the producer speaks "
+                            "protocol %d, this consumer's KV cache layout needs "
+                            "%d; run the same vLLM version on both sides",
+                            handshake_version(identity),
+                            min_producer_version,
                         )
                         # Undecodable, so the producer fails the handshake.
                         sock.send_multipart((identity, b"", b""))
@@ -2638,6 +2730,18 @@ class MoRIIOConnectorWorker:
                 raise HandshakeRefusedError(
                     f"Cannot transfer KV with {expected_engine_id}: {e}"
                 ) from e
+            if self.is_producer and self.mode == MoRIIOMode.WRITE:
+                try:
+                    validate_peer_transfer_groups(
+                        self.layer_to_group,
+                        self.window_transfer_groups,
+                        self._has_mamba,
+                        metadata,
+                    )
+                except ValueError as e:
+                    raise HandshakeRefusedError(
+                        f"Cannot write KV into {expected_engine_id}: {e}"
+                    ) from e
             got_metadata_time = time.perf_counter()
             logger.info(
                 "MoRIIO handshake: get metadata took: %s",
@@ -3212,6 +3316,14 @@ class MoRIIOConnectorWorker:
             owned_block_layouts={
                 name: list(owned) for name, owned in self.owned_block_layouts.items()
             },
+            block_strides=self.block_strides,
+            transfer_groups_by_layer=self.layer_to_group,
+            window_transfer_groups=self.window_transfer_groups,
+            full_transfer_group=self.full_transfer_group,
+        )
+        min_producer_version = required_producer_version(
+            metadata,
+            self.vllm_config.cache_config.get_resolved_kv_cache_layout().is_block_outermost,
         )
         ready_event = threading.Event()
         self._moriio_handshake_listener_t = threading.Thread(
@@ -3223,6 +3335,7 @@ class MoRIIOConnectorWorker:
                 self.tp_rank,
                 self.dp_rank,
                 self.layer_name_to_local_kv_cache_metadata,
+                min_producer_version,
             ),
             daemon=True,
             name="moriio_handshake_listener",
@@ -3242,6 +3355,7 @@ class MoRIIOConnectorWorker:
         self.mamba_state_layouts: dict[str, MambaStateLayout] = {}
         self.attention_block_sizes: dict[str, int] = {}
         self.owned_block_layouts: dict[str, OwnedBlockLayout] = {}
+        self.block_strides: dict[str, int] = {}
         for layer_name, kv_cache in kv_caches.items():
             owned = get_owned_block_layout(
                 self.layer_to_spec.get(layer_name), self.tp_rank
@@ -3259,9 +3373,12 @@ class MoRIIOConnectorWorker:
                     )
                 self.owned_block_layouts[layer_name] = owned
             if not self._is_mamba_layer(layer_name):
-                self.attention_block_sizes[layer_name] = (
-                    self._get_layer_transfer_geometry(layer_name).block_size
-                )
+                geometry = self._get_layer_transfer_geometry(layer_name)
+                self.attention_block_sizes[layer_name] = geometry.block_size
+                if owned is None:
+                    self.block_strides[layer_name] = (
+                        geometry.block_stride * kv_cache.element_size()
+                    )
             if self._is_mamba_layer(layer_name):
                 assert self._conv_decomp is not None
                 conv, ssm = kda_conv_ssm(
@@ -4219,6 +4336,11 @@ class MoRIIOConnectorWorker:
                 )
         kv_cache = self.kv_caches[layer_name]
         remote_num_blocks = remote_moriio_meta.num_blocks
+        remote_block_bytes = (
+            None
+            if remote_owned is not None
+            else remote_moriio_meta.block_strides.get(layer_name)
+        )
         geometry = cast(
             LayerTransferGeometry,
             get_layer_transfer_geometry(
@@ -4234,6 +4356,7 @@ class MoRIIOConnectorWorker:
             element_size,
             remote_num_blocks,
             remote_owned,
+            remote_block_bytes,
             tuple(local_block_ids),
             tuple(remote_block_ids),
         )
@@ -4246,6 +4369,7 @@ class MoRIIOConnectorWorker:
                 remote_block_ids,
                 remote_num_blocks,
                 remote_owned,
+                remote_block_bytes,
             )
         local, remote, sizes = plan
         if self.kv_layer_mr_offset:
@@ -4370,7 +4494,11 @@ class MoRIIOConnectorWorker:
         if local is None or remote_wire is None:
             # MLA latents, or a peer that does not advertise layouts.
             return True
-        return local.is_dense and HeadLayout.from_wire(remote_wire) == local
+        remote = HeadLayout.from_wire(remote_wire)
+        if layer_name in remote_moriio_meta.block_strides:
+            # Whole blocks are placed at the peer's own block stride.
+            remote = remote._replace(block_stride=local.block_stride)
+        return local.is_dense and remote == local
 
     def _compute_read_attention_offsets(
         self,

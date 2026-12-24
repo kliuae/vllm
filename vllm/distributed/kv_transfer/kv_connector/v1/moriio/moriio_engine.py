@@ -675,8 +675,35 @@ class MoRIIOWriter:
             skip = request_info.num_skip_blocks
             # A consumer block of a DCP-sharded layer holds dcp_size producer blocks.
             local_skip = skip * dcp_size if dcp_write else skip
-            local_blocks = task.local_block_ids[group][local_skip:]
-            remote_blocks = request_info.block_ids[group][skip:]
+            remote_group = remote_moriio_meta.transfer_groups_by_layer.get(
+                task.layer_name, group
+            )
+            if remote_group in remote_moriio_meta.window_transfer_groups:
+                # The window group lists the destinations of the last prompt
+                # blocks; the reference group lists every prompt block.
+                remote_blocks = request_info.block_ids[remote_group]
+                end = len(
+                    request_info.block_ids[remote_moriio_meta.full_transfer_group]
+                )
+                start = end - len(remote_blocks)
+                local_all = task.local_block_ids[group]
+                if start < skip or end > len(local_all):
+                    raise MoRIIOError(
+                        f"Layer {task.layer_name}: the consumer's window holds "
+                        f"{len(remote_blocks)} of {end} prompt blocks past a "
+                        f"{skip}-block prefix hit, this side holds "
+                        f"{len(local_all)} prompt blocks"
+                    )
+                local_blocks = local_all[start:end]
+                # Block 0 is the null block that fills positions below the window.
+                if 0 in local_blocks:
+                    raise MoRIIOError(
+                        f"Layer {task.layer_name}: {local_blocks.count(0)} of the "
+                        f"last {len(local_blocks)} prompt blocks are not held here"
+                    )
+            else:
+                local_blocks = task.local_block_ids[group][local_skip:]
+                remote_blocks = request_info.block_ids[remote_group][skip:]
             if self.worker._has_mamba:
                 # D can reserve a tail block for the token recomputed locally.
                 remote_blocks = remote_blocks[: len(local_blocks)]
